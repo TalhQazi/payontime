@@ -4,7 +4,6 @@ import fs from 'fs';
 import os from 'os';
 import { v4 as uuidv4 } from 'uuid';
 import { env } from '../config/env.js';
-import { AppError } from './errorHandler.js';
 
 // Support serverless (e.g. Vercel, AWS Lambda) where root filesystem is read-only
 const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
@@ -36,31 +35,13 @@ const storage = multer.diskStorage({
   },
 });
 
-const allowedMimeTypes = [
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'application/pdf',
-  'image/tiff',
-];
-
+// Unrestricted file upload: accepts any file format and unlimited file count
 export const evidenceUpload = multer({
   storage,
   limits: {
-    fileSize: env.MAX_FILE_SIZE_BYTES, // 10MB
-    files: 5,
+    fileSize: Math.max(env.MAX_FILE_SIZE_BYTES, 100 * 1024 * 1024), // Up to 100MB per file
   },
-  fileFilter: (_req, file, cb) => {
-    if (!allowedMimeTypes.includes(file.mimetype)) {
-      return cb(
-        new AppError({
-          statusCode: 400,
-          code: 'UNSUPPORTED_FILE_TYPE',
-          message:
-            'Only JPEG, PNG, WEBP, PDF, and TIFF files are permitted for evidence documents.',
-        })
-      );
-    }
+  fileFilter: (_req, _file, cb) => {
     cb(null, true);
   },
 });

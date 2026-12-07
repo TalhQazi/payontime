@@ -31,6 +31,7 @@ const VerificationDocumentSchema = new Schema<IVerificationDocument>({
       'UTILITY_BILL',
       'GOVERNMENT_PHOTO_ID',
       'BANK_STATEMENT',
+      'ADDITIONAL_DOCUMENT',
     ],
     required: true,
   },

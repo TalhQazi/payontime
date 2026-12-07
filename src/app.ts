@@ -24,6 +24,7 @@ import { notificationRouter } from './routes/notificationRoutes.js';
 import { deviceRouter } from './routes/deviceRoutes.js';
 import { syncRouter } from './routes/syncRoutes.js';
 import { customerPortalRouter } from './routes/customerPortalRoutes.js';
+import { adminRouter } from './routes/adminRoutes.js';
 
 // Non-blocking connection initiator for serverless environments
 let isConnecting = false;
@@ -96,7 +97,7 @@ export function createApp(): Application {
     res.status(200).json({
       name: 'TheyPayOnTime API',
       status: 'ONLINE',
-      version: '1.0.1',
+      version: '1.0.2',
       documentation: '/api-docs',
       health: '/health',
       timestamp: new Date().toISOString(),
@@ -125,7 +126,7 @@ export function createApp(): Application {
       status: 'UP',
       timestamp: new Date().toISOString(),
       service: 'TheyPayOnTime-Backend',
-      version: '1.0.1',
+      version: '1.0.2',
       database: dbStatusMap[dbState] || 'UNKNOWN',
       complianceGate: {
         liveConsumerReportingEnabled: env.ENABLE_LIVE_CONSUMER_REPORTING,
@@ -147,6 +148,7 @@ export function createApp(): Application {
   apiV1.use('/devices', deviceRouter);
   apiV1.use('/sync', syncRouter);
   apiV1.use('/customer-portal', customerPortalRouter);
+  apiV1.use('/admin', adminRouter);
 
   app.use('/api/v1', apiV1);
 

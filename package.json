@@ -1,6 +1,6 @@
 {
   "name": "theypayontime-backend",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Production REST API backend for TheyPayOnTime.com",
   "main": "api/index.js",
   "scripts": {

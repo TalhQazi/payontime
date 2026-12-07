@@ -23,7 +23,8 @@ export type VerificationDocType =
   | 'TAX_ID_DOCUMENT'
   | 'UTILITY_BILL'
   | 'GOVERNMENT_PHOTO_ID'
-  | 'BANK_STATEMENT';
+  | 'BANK_STATEMENT'
+  | 'ADDITIONAL_DOCUMENT';
 
 export type SubscriptionPlan = 'STARTER' | 'GROWTH' | 'ENTERPRISE';
 

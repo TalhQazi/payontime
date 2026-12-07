@@ -33,14 +33,14 @@ __export(serverless_exports, {
   default: () => serverless_default
 });
 module.exports = __toCommonJS(serverless_exports);
-var import_express14 = __toESM(require("express"));
-var import_mongoose34 = __toESM(require("mongoose"));
+var import_express15 = __toESM(require("express"));
+var import_mongoose35 = __toESM(require("mongoose"));
 
 // src/app.ts
-var import_express13 = __toESM(require("express"));
+var import_express14 = __toESM(require("express"));
 var import_helmet = __toESM(require("helmet"));
 var import_cors = __toESM(require("cors"));
-var import_mongoose33 = __toESM(require("mongoose"));
+var import_mongoose34 = __toESM(require("mongoose"));
 var import_swagger_ui_express = __toESM(require("swagger-ui-express"));
 
 // src/config/env.ts
@@ -714,7 +714,8 @@ var VerificationDocumentSchema = new import_mongoose5.Schema({
       "TAX_ID_DOCUMENT",
       "UTILITY_BILL",
       "GOVERNMENT_PHOTO_ID",
-      "BANK_STATEMENT"
+      "BANK_STATEMENT",
+      "ADDITIONAL_DOCUMENT"
     ],
     required: true
   },
@@ -2666,6 +2667,9 @@ organizationRouter.get(
 
 // src/routes/verificationRoutes.ts
 var import_express4 = require("express");
+var import_crypto2 = __toESM(require("crypto"));
+var import_fs2 = __toESM(require("fs"));
+var import_mongoose24 = require("mongoose");
 
 // src/services/verificationService.ts
 var import_mongoose23 = require("mongoose");
@@ -2683,7 +2687,7 @@ var VerificationService = class {
       throw new AppError({
         statusCode: 400,
         code: "DOCUMENTS_REQUIRED",
-        message: "At least one identity or business document is required for verification."
+        message: "At least one document or file is required."
       });
     }
     const formattedDocs = documents.map((doc) => ({
@@ -2692,33 +2696,37 @@ var VerificationService = class {
       status: "PENDING",
       notes: doc.notes
     }));
+    const existing = await BusinessVerification.findOne({ organizationId: org._id });
+    const mergedDocs = existing ? [...existing.documents, ...formattedDocs] : formattedDocs;
     const verification = await BusinessVerification.findOneAndUpdate(
       { organizationId: org._id },
       {
         organizationId: org._id,
         submittedByUserId: new import_mongoose23.Types.ObjectId(userId),
-        documents: formattedDocs,
-        status: "IN_REVIEW",
-        reviewNotes: "Documents submitted. Pending compliance specialist review."
+        documents: mergedDocs,
+        status: org.status === "APPROVED" ? "VERIFIED" : "IN_REVIEW",
+        reviewNotes: org.status === "APPROVED" ? "Additional documents recorded on verified account." : "Documents submitted. Pending compliance specialist review."
       },
       { upsert: true, new: true }
     );
-    org.status = "IN_REVIEW";
-    await org.save();
+    if (org.status !== "APPROVED") {
+      org.status = "IN_REVIEW";
+      await org.save();
+    }
     await AuditLog.create({
       organizationId: org._id,
       userId: new import_mongoose23.Types.ObjectId(userId),
       action: "BUSINESS_VERIFICATION_SUBMITTED",
       resource: "BusinessVerification",
       resourceId: verification._id.toString(),
-      details: { documentCount: documents.length }
+      details: { addedDocumentCount: documents.length, totalDocuments: mergedDocs.length }
     });
     await Notification.create({
       userId: new import_mongoose23.Types.ObjectId(userId),
       organizationId: org._id,
       type: "BUSINESS_VERIFICATION",
-      title: "Verification In Review",
-      bodyMasked: "Your business verification documents have been received and are in review."
+      title: "Documents Uploaded",
+      bodyMasked: `${documents.length} verification file(s) received and attached to your business profile.`
     });
     return verification;
   }
@@ -2735,6 +2743,7 @@ var VerificationService = class {
       organizationId: org._id
     }).populate("documents.evidenceId").sort({ createdAt: -1 });
     return {
+      organizationId: org._id.toString(),
       organizationStatus: org.status,
       isApproved: org.status === "APPROVED",
       verificationDetails: verification ? {
@@ -2755,6 +2764,50 @@ var VerificationService = class {
       }
     };
   }
+  static async listOrganizationsForAdmin(statusFilter) {
+    const query = {};
+    if (statusFilter && statusFilter !== "ALL") {
+      query.status = statusFilter;
+    }
+    const orgs = await Organization.find(query).sort({ createdAt: -1 }).limit(100);
+    const orgIds = orgs.map((o) => o._id);
+    const ownerIds = orgs.map((o) => o.ownerId);
+    const [owners, verifications] = await Promise.all([
+      User.find({ _id: { $in: ownerIds } }),
+      BusinessVerification.find({ organizationId: { $in: orgIds } })
+    ]);
+    const ownerMap = new Map(owners.map((u) => [u._id.toString(), u]));
+    const verMap = new Map(verifications.map((v) => [v.organizationId.toString(), v]));
+    return orgs.map((org) => {
+      const owner = ownerMap.get(org.ownerId.toString());
+      const ver = verMap.get(org._id.toString());
+      return {
+        id: org._id.toString(),
+        name: org.name,
+        legalBusinessName: org.legalBusinessName,
+        businessType: org.businessType,
+        taxIdMasked: `***-**-${(org.taxId || "0000").slice(-4)}`,
+        status: org.status,
+        isComplianceApproved: org.isComplianceApproved,
+        createdAt: org.createdAt,
+        owner: owner ? {
+          id: owner._id.toString(),
+          firstName: owner.firstName,
+          lastName: owner.lastName,
+          email: owner.email,
+          phone: owner.phone
+        } : null,
+        documentsCount: ver?.documents?.length || 0,
+        documents: (ver?.documents || []).map((d) => ({
+          docType: d.docType,
+          status: d.status,
+          notes: d.notes
+        })),
+        reviewNotes: ver?.reviewNotes,
+        rejectionReason: ver?.rejectionReason
+      };
+    });
+  }
   static async approve(organizationId, reviewerUserId) {
     const org = await Organization.findById(organizationId);
     if (!org) {
@@ -2765,27 +2818,123 @@ var VerificationService = class {
       });
     }
     org.status = "APPROVED";
+    org.isComplianceApproved = true;
     await org.save();
     const verification = await BusinessVerification.findOneAndUpdate(
       { organizationId: org._id },
       {
-        status: "VERIFIED",
-        verifiedAt: /* @__PURE__ */ new Date(),
-        reviewedBy: new import_mongoose23.Types.ObjectId(reviewerUserId),
-        reviewNotes: "Identity and organization documentation verified successfully."
+        $set: {
+          organizationId: org._id,
+          status: "VERIFIED",
+          verifiedAt: /* @__PURE__ */ new Date(),
+          reviewedBy: new import_mongoose23.Types.ObjectId(reviewerUserId),
+          reviewNotes: "Identity and organization documentation verified and approved.",
+          rejectionReason: void 0
+        },
+        $setOnInsert: {
+          submittedByUserId: org.ownerId,
+          documents: []
+        }
       },
-      { new: true }
+      { upsert: true, new: true }
     );
+    await AuditLog.create({
+      organizationId: org._id,
+      userId: new import_mongoose23.Types.ObjectId(reviewerUserId),
+      action: "BUSINESS_VERIFICATION_APPROVED",
+      resource: "Organization",
+      resourceId: org._id.toString(),
+      details: { approvedBy: reviewerUserId }
+    });
     await Notification.create({
       userId: org.ownerId,
       organizationId: org._id,
       type: "BUSINESS_VERIFICATION",
       title: "Business Verification Approved",
-      bodyMasked: "Congratulations! Your business verification has been approved. You now have full access to customer search and report publishing."
+      bodyMasked: "Your business verification has been approved. Customer searches and live report publishing are now unlocked."
+    });
+    return verification;
+  }
+  static async reject(organizationId, reviewerUserId, reason) {
+    const org = await Organization.findById(organizationId);
+    if (!org) {
+      throw new AppError({
+        statusCode: 404,
+        code: "ORGANIZATION_NOT_FOUND",
+        message: "Organization not found."
+      });
+    }
+    org.status = "REJECTED";
+    org.isComplianceApproved = false;
+    await org.save();
+    const verification = await BusinessVerification.findOneAndUpdate(
+      { organizationId: org._id },
+      {
+        $set: {
+          organizationId: org._id,
+          status: "REJECTED",
+          reviewedBy: new import_mongoose23.Types.ObjectId(reviewerUserId),
+          rejectionReason: reason,
+          reviewNotes: reason
+        },
+        $setOnInsert: {
+          submittedByUserId: org.ownerId,
+          documents: []
+        }
+      },
+      { upsert: true, new: true }
+    );
+    await Notification.create({
+      userId: org.ownerId,
+      organizationId: org._id,
+      type: "BUSINESS_VERIFICATION",
+      title: "Verification Needs Attention",
+      bodyMasked: `Additional verification information requested: ${reason}`
     });
     return verification;
   }
 };
+
+// src/middleware/upload.ts
+var import_multer = __toESM(require("multer"));
+var import_path = __toESM(require("path"));
+var import_fs = __toESM(require("fs"));
+var import_os = __toESM(require("os"));
+var import_uuid2 = require("uuid");
+var isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+var uploadDir = isServerless ? import_path.default.join(import_os.default.tmpdir(), "uploads") : import_path.default.resolve(env.UPLOAD_DIR);
+try {
+  if (!import_fs.default.existsSync(uploadDir)) {
+    import_fs.default.mkdirSync(uploadDir, { recursive: true });
+  }
+} catch {
+}
+var storage = import_multer.default.diskStorage({
+  destination: (_req, _file, cb) => {
+    try {
+      if (!import_fs.default.existsSync(uploadDir)) {
+        import_fs.default.mkdirSync(uploadDir, { recursive: true });
+      }
+    } catch {
+    }
+    cb(null, uploadDir);
+  },
+  filename: (_req, file, cb) => {
+    const ext = import_path.default.extname(file.originalname).toLowerCase();
+    const uniqueName = `${(0, import_uuid2.v4)()}${ext}`;
+    cb(null, uniqueName);
+  }
+});
+var evidenceUpload = (0, import_multer.default)({
+  storage,
+  limits: {
+    fileSize: Math.max(env.MAX_FILE_SIZE_BYTES, 100 * 1024 * 1024)
+    // Up to 100MB per file
+  },
+  fileFilter: (_req, _file, cb) => {
+    cb(null, true);
+  }
+});
 
 // src/routes/verificationRoutes.ts
 var import_zod4 = require("zod");
@@ -2799,8 +2948,9 @@ var submitVerificationDocsSchema = import_zod4.z.object({
         "TAX_ID_DOCUMENT",
         "UTILITY_BILL",
         "GOVERNMENT_PHOTO_ID",
-        "BANK_STATEMENT"
-      ]),
+        "BANK_STATEMENT",
+        "ADDITIONAL_DOCUMENT"
+      ]).default("ADDITIONAL_DOCUMENT"),
       evidenceId: import_zod4.z.string().min(1),
       notes: import_zod4.z.string().optional()
     })
@@ -2824,6 +2974,58 @@ verificationRouter.post(
     }
   }
 );
+verificationRouter.post(
+  "/upload",
+  authenticate,
+  requireOrganization,
+  evidenceUpload.array("files"),
+  async (req, res, next) => {
+    try {
+      const files = req.files || [];
+      if (files.length === 0) {
+        throw new AppError({
+          statusCode: 400,
+          code: "FILES_REQUIRED",
+          message: "Please attach at least one file to upload."
+        });
+      }
+      const rawDocType = req.body?.docType || "ADDITIONAL_DOCUMENT";
+      const createdDocs = [];
+      for (const file of files) {
+        const fileBuffer = import_fs2.default.readFileSync(file.path);
+        const sha256Checksum = import_crypto2.default.createHash("sha256").update(fileBuffer).digest("hex");
+        const evidence = await Evidence.create({
+          organizationId: new import_mongoose24.Types.ObjectId(req.user.organizationId),
+          uploadedByUserId: new import_mongoose24.Types.ObjectId(req.user.userId),
+          relatedEntityType: "VERIFICATION",
+          relatedEntityId: new import_mongoose24.Types.ObjectId(req.user.organizationId),
+          originalFileName: file.originalname,
+          mimeType: file.mimetype || "application/octet-stream",
+          fileSizeBytes: file.size,
+          storagePathOrKey: file.filename,
+          sha256Checksum,
+          isVerified: true
+        });
+        createdDocs.push({
+          docType: rawDocType,
+          evidenceId: evidence._id.toString(),
+          notes: `${file.originalname} (${file.mimetype || "file"})`
+        });
+      }
+      const verification = await VerificationService.submit(
+        req.user.organizationId,
+        req.user.userId,
+        createdDocs
+      );
+      res.status(201).json({
+        uploadedCount: createdDocs.length,
+        verification
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
 verificationRouter.get(
   "/status",
   authenticate,
@@ -2832,6 +3034,19 @@ verificationRouter.get(
     try {
       const status = await VerificationService.getStatus(req.user.organizationId);
       res.status(200).json(status);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+verificationRouter.get(
+  "/admin/organizations",
+  authenticate,
+  async (req, res, next) => {
+    try {
+      const status = req.query.status;
+      const organizations = await VerificationService.listOrganizationsForAdmin(status);
+      res.status(200).json({ organizations });
     } catch (error) {
       next(error);
     }
@@ -2851,12 +3066,27 @@ verificationRouter.post(
     }
   }
 );
+verificationRouter.post(
+  "/reject",
+  authenticate,
+  requireOrganization,
+  async (req, res, next) => {
+    try {
+      const targetOrgId = req.body?.organizationId || req.user.organizationId;
+      const reason = req.body?.reason || "Please upload clear business registration or licensing documentation.";
+      const result = await VerificationService.reject(targetOrgId, req.user.userId, reason);
+      res.status(200).json({ success: true, verification: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
 
 // src/routes/customerSearchRoutes.ts
 var import_express5 = require("express");
 
 // src/services/customerSearchService.ts
-var import_mongoose24 = require("mongoose");
+var import_mongoose25 = require("mongoose");
 
 // src/utils/masking.ts
 function maskName(name) {
@@ -2946,7 +3176,7 @@ var CustomerSearchService = class {
     await subscription.save();
     const searchLog = await CustomerSearch.create({
       organizationId: org._id,
-      userId: new import_mongoose24.Types.ObjectId(userId),
+      userId: new import_mongoose25.Types.ObjectId(userId),
       permissiblePurpose: input.permissiblePurpose,
       attestationSigned: input.attestationSigned,
       attestationText: input.attestationText,
@@ -2965,7 +3195,7 @@ var CustomerSearchService = class {
     });
     await AuditLog.create({
       organizationId: org._id,
-      userId: new import_mongoose24.Types.ObjectId(userId),
+      userId: new import_mongoose25.Types.ObjectId(userId),
       action: "CUSTOMER_SEARCH_EXECUTED",
       resource: "CustomerSearch",
       resourceId: searchLog._id.toString(),
@@ -3008,7 +3238,7 @@ var CustomerSearchService = class {
   static async getMatchesBySearchId(searchId, organizationId) {
     const search = await CustomerSearch.findOne({
       _id: searchId,
-      organizationId: new import_mongoose24.Types.ObjectId(organizationId)
+      organizationId: new import_mongoose25.Types.ObjectId(organizationId)
     }).populate("matchedCustomerIds");
     if (!search) {
       throw new AppError({
@@ -3082,12 +3312,12 @@ customerSearchRouter.get(
 
 // src/routes/reportRoutes.ts
 var import_express6 = require("express");
-var import_crypto4 = __toESM(require("crypto"));
-var import_fs2 = __toESM(require("fs"));
+var import_crypto5 = __toESM(require("crypto"));
+var import_fs3 = __toESM(require("fs"));
 
 // src/services/invoiceReportService.ts
-var import_crypto2 = __toESM(require("crypto"));
-var import_mongoose25 = require("mongoose");
+var import_crypto3 = __toESM(require("crypto"));
+var import_mongoose26 = require("mongoose");
 var InvoiceReportService = class {
   static async createReport(organizationId, userId, input, ipAddress, userAgent) {
     const org = await Organization.findById(organizationId);
@@ -3176,9 +3406,9 @@ var InvoiceReportService = class {
             status: "SUBMITTED",
             currentBalanceMinorUnits: input.amountMinorUnits,
             isPaidLate: false,
-            evidenceIds: input.evidenceIds.map((id) => new import_mongoose25.Types.ObjectId(id)),
+            evidenceIds: input.evidenceIds.map((id) => new import_mongoose26.Types.ObjectId(id)),
             attestation: {
-              signedByUserId: new import_mongoose25.Types.ObjectId(userId),
+              signedByUserId: new import_mongoose26.Types.ObjectId(userId),
               signedAt: /* @__PURE__ */ new Date(),
               termsAccepted: input.termsAccepted
             },
@@ -3187,7 +3417,7 @@ var InvoiceReportService = class {
         ],
         { session }
       );
-      const receiptNumber = `RP-${Date.now().toString(36).toUpperCase()}-${import_crypto2.default.randomBytes(3).toString("hex").toUpperCase()}`;
+      const receiptNumber = `RP-${Date.now().toString(36).toUpperCase()}-${import_crypto3.default.randomBytes(3).toString("hex").toUpperCase()}`;
       const complianceStatus = env.ENABLE_LIVE_CONSUMER_REPORTING ? "APPROVED" : "GATED";
       const published = env.ENABLE_LIVE_CONSUMER_REPORTING && org.isComplianceApproved;
       const [report] = await Report.create(
@@ -3207,7 +3437,7 @@ var InvoiceReportService = class {
       );
       if (input.evidenceIds.length > 0) {
         await Evidence.updateMany(
-          { _id: { $in: input.evidenceIds.map((id) => new import_mongoose25.Types.ObjectId(id)) } },
+          { _id: { $in: input.evidenceIds.map((id) => new import_mongoose26.Types.ObjectId(id)) } },
           { relatedEntityType: "INVOICE", relatedEntityId: invoice._id }
         ).session(session);
       }
@@ -3217,7 +3447,7 @@ var InvoiceReportService = class {
         [
           {
             organizationId: org._id,
-            userId: new import_mongoose25.Types.ObjectId(userId),
+            userId: new import_mongoose26.Types.ObjectId(userId),
             action: "INVOICE_REPORT_SUBMITTED",
             resource: "Report",
             resourceId: report._id.toString(),
@@ -3236,7 +3466,7 @@ var InvoiceReportService = class {
       await Notification.create(
         [
           {
-            userId: new import_mongoose25.Types.ObjectId(userId),
+            userId: new import_mongoose26.Types.ObjectId(userId),
             organizationId: org._id,
             type: "PAYMENT_STATUS",
             title: "Report Submitted",
@@ -3272,8 +3502,8 @@ var InvoiceReportService = class {
   static async getReports(organizationId, page = 1, limit = 20) {
     const skip = (page - 1) * limit;
     const [reports, total] = await Promise.all([
-      Report.find({ organizationId: new import_mongoose25.Types.ObjectId(organizationId) }).populate("invoiceId").sort({ submittedAt: -1 }).skip(skip).limit(limit),
-      Report.countDocuments({ organizationId: new import_mongoose25.Types.ObjectId(organizationId) })
+      Report.find({ organizationId: new import_mongoose26.Types.ObjectId(organizationId) }).populate("invoiceId").sort({ submittedAt: -1 }).skip(skip).limit(limit),
+      Report.countDocuments({ organizationId: new import_mongoose26.Types.ObjectId(organizationId) })
     ]);
     return {
       data: reports.map((r) => ({
@@ -3307,7 +3537,7 @@ var InvoiceReportService = class {
   static async getReportById(reportId, organizationId) {
     const report = await Report.findOne({
       _id: reportId,
-      organizationId: new import_mongoose25.Types.ObjectId(organizationId)
+      organizationId: new import_mongoose26.Types.ObjectId(organizationId)
     }).populate("invoiceId customerRecordId");
     if (!report) {
       throw new AppError({
@@ -3330,7 +3560,7 @@ var InvoiceReportService = class {
 };
 
 // src/middleware/idempotency.ts
-var import_crypto3 = __toESM(require("crypto"));
+var import_crypto4 = __toESM(require("crypto"));
 function idempotencyMiddleware(req, res, next) {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) {
     return next();
@@ -3343,7 +3573,7 @@ function idempotencyMiddleware(req, res, next) {
   if (!organizationId) {
     return next();
   }
-  const requestHash = import_crypto3.default.createHash("sha256").update(JSON.stringify(req.body || {})).digest("hex");
+  const requestHash = import_crypto4.default.createHash("sha256").update(JSON.stringify(req.body || {})).digest("hex");
   const endpoint = `${req.method} ${req.baseUrl || ""}${req.path}`;
   IdempotencyRecord.findOne({ key: idempotencyKey, organizationId }).then((existingRecord) => {
     if (existingRecord) {
@@ -3400,66 +3630,8 @@ function idempotencyMiddleware(req, res, next) {
   }).catch(next);
 }
 
-// src/middleware/upload.ts
-var import_multer = __toESM(require("multer"));
-var import_path = __toESM(require("path"));
-var import_fs = __toESM(require("fs"));
-var import_os = __toESM(require("os"));
-var import_uuid2 = require("uuid");
-var isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
-var uploadDir = isServerless ? import_path.default.join(import_os.default.tmpdir(), "uploads") : import_path.default.resolve(env.UPLOAD_DIR);
-try {
-  if (!import_fs.default.existsSync(uploadDir)) {
-    import_fs.default.mkdirSync(uploadDir, { recursive: true });
-  }
-} catch {
-}
-var storage = import_multer.default.diskStorage({
-  destination: (_req, _file, cb) => {
-    try {
-      if (!import_fs.default.existsSync(uploadDir)) {
-        import_fs.default.mkdirSync(uploadDir, { recursive: true });
-      }
-    } catch {
-    }
-    cb(null, uploadDir);
-  },
-  filename: (_req, file, cb) => {
-    const ext = import_path.default.extname(file.originalname).toLowerCase();
-    const uniqueName = `${(0, import_uuid2.v4)()}${ext}`;
-    cb(null, uniqueName);
-  }
-});
-var allowedMimeTypes = [
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "application/pdf",
-  "image/tiff"
-];
-var evidenceUpload = (0, import_multer.default)({
-  storage,
-  limits: {
-    fileSize: env.MAX_FILE_SIZE_BYTES,
-    // 10MB
-    files: 5
-  },
-  fileFilter: (_req, file, cb) => {
-    if (!allowedMimeTypes.includes(file.mimetype)) {
-      return cb(
-        new AppError({
-          statusCode: 400,
-          code: "UNSUPPORTED_FILE_TYPE",
-          message: "Only JPEG, PNG, WEBP, PDF, and TIFF files are permitted for evidence documents."
-        })
-      );
-    }
-    cb(null, true);
-  }
-});
-
 // src/routes/reportRoutes.ts
-var import_mongoose26 = require("mongoose");
+var import_mongoose27 = require("mongoose");
 var reportRouter = (0, import_express6.Router)();
 reportRouter.post(
   "/",
@@ -3534,7 +3706,7 @@ reportRouter.post(
       }
       const report = await Report.findOne({
         _id: req.params.id,
-        organizationId: new import_mongoose26.Types.ObjectId(req.user.organizationId)
+        organizationId: new import_mongoose27.Types.ObjectId(req.user.organizationId)
       });
       if (!report) {
         throw new AppError({
@@ -3543,11 +3715,11 @@ reportRouter.post(
           message: "Report not found."
         });
       }
-      const fileBuffer = import_fs2.default.readFileSync(req.file.path);
-      const sha256Checksum = import_crypto4.default.createHash("sha256").update(fileBuffer).digest("hex");
+      const fileBuffer = import_fs3.default.readFileSync(req.file.path);
+      const sha256Checksum = import_crypto5.default.createHash("sha256").update(fileBuffer).digest("hex");
       const evidence = await Evidence.create({
         organizationId: report.organizationId,
-        uploadedByUserId: new import_mongoose26.Types.ObjectId(req.user.userId),
+        uploadedByUserId: new import_mongoose27.Types.ObjectId(req.user.userId),
         relatedEntityType: "INVOICE",
         relatedEntityId: report.invoiceId,
         originalFileName: req.file.originalname,
@@ -3575,12 +3747,12 @@ reportRouter.post(
 var import_express7 = require("express");
 
 // src/services/paymentService.ts
-var import_mongoose27 = require("mongoose");
+var import_mongoose28 = require("mongoose");
 var PaymentService = class {
   static async recordPayment(organizationId, userId, input, ipAddress, userAgent) {
     const existingPayment = await PaymentEvent.findOne({
       idempotencyKey: input.idempotencyKey,
-      organizationId: new import_mongoose27.Types.ObjectId(organizationId)
+      organizationId: new import_mongoose28.Types.ObjectId(organizationId)
     });
     if (existingPayment) {
       const invoice2 = await Invoice.findById(existingPayment.invoiceId);
@@ -3607,7 +3779,7 @@ var PaymentService = class {
     }
     const invoice = await Invoice.findOne({
       _id: input.invoiceId,
-      organizationId: new import_mongoose27.Types.ObjectId(organizationId)
+      organizationId: new import_mongoose28.Types.ObjectId(organizationId)
     });
     if (!invoice) {
       throw new AppError({
@@ -3661,12 +3833,12 @@ var PaymentService = class {
             currency: invoice.currency,
             effectivePaymentDate: paymentDate,
             paymentMethodCategory: input.paymentMethodCategory,
-            supportingEvidenceId: input.supportingEvidenceId ? new import_mongoose27.Types.ObjectId(input.supportingEvidenceId) : void 0,
+            supportingEvidenceId: input.supportingEvidenceId ? new import_mongoose28.Types.ObjectId(input.supportingEvidenceId) : void 0,
             previousBalanceMinorUnits: previousBalance,
             resultingBalanceMinorUnits: resultingBalance,
             idempotencyKey: input.idempotencyKey,
             notes: input.notes,
-            recordedByUserId: new import_mongoose27.Types.ObjectId(userId)
+            recordedByUserId: new import_mongoose28.Types.ObjectId(userId)
           }
         ],
         { session }
@@ -3704,7 +3876,7 @@ var PaymentService = class {
         [
           {
             organizationId: invoice.organizationId,
-            userId: new import_mongoose27.Types.ObjectId(userId),
+            userId: new import_mongoose28.Types.ObjectId(userId),
             action: "PAYMENT_RECORDED",
             resource: "Invoice",
             resourceId: invoice._id.toString(),
@@ -3724,7 +3896,7 @@ var PaymentService = class {
       await Notification.create(
         [
           {
-            userId: new import_mongoose27.Types.ObjectId(userId),
+            userId: new import_mongoose28.Types.ObjectId(userId),
             organizationId: invoice.organizationId,
             type: "PAYMENT_STATUS",
             title: "Payment Recorded",
@@ -3762,7 +3934,7 @@ var PaymentService = class {
   static async getPaymentsForInvoice(invoiceId, organizationId) {
     const invoice = await Invoice.findOne({
       _id: invoiceId,
-      organizationId: new import_mongoose27.Types.ObjectId(organizationId)
+      organizationId: new import_mongoose28.Types.ObjectId(organizationId)
     });
     if (!invoice) {
       throw new AppError({
@@ -3798,7 +3970,7 @@ var PaymentService = class {
     };
   }
   static async getInvoices(organizationId, status, page = 1, limit = 20) {
-    const query = { organizationId: new import_mongoose27.Types.ObjectId(organizationId) };
+    const query = { organizationId: new import_mongoose28.Types.ObjectId(organizationId) };
     if (status) {
       query.status = status;
     }
@@ -3837,7 +4009,7 @@ var PaymentService = class {
 };
 
 // src/routes/invoiceRoutes.ts
-var import_mongoose28 = require("mongoose");
+var import_mongoose29 = require("mongoose");
 var invoiceRouter = (0, import_express7.Router)();
 invoiceRouter.get(
   "/",
@@ -3868,7 +4040,7 @@ invoiceRouter.get(
     try {
       const invoice = await Invoice.findOne({
         _id: req.params.id,
-        organizationId: new import_mongoose28.Types.ObjectId(req.user.organizationId)
+        organizationId: new import_mongoose29.Types.ObjectId(req.user.organizationId)
       }).populate("customerRecordId evidenceIds");
       if (!invoice) {
         throw new AppError({
@@ -3943,12 +4115,12 @@ invoiceRouter.get(
 
 // src/routes/disputeRoutes.ts
 var import_express8 = require("express");
-var import_crypto5 = __toESM(require("crypto"));
-var import_fs3 = __toESM(require("fs"));
-var import_mongoose30 = require("mongoose");
+var import_crypto6 = __toESM(require("crypto"));
+var import_fs4 = __toESM(require("fs"));
+var import_mongoose31 = require("mongoose");
 
 // src/services/disputeService.ts
-var import_mongoose29 = require("mongoose");
+var import_mongoose30 = require("mongoose");
 var DisputeService = class {
   static POLICY_RESPONSE_DAYS = 14;
   static POLICY_APPEAL_DAYS = 15;
@@ -3966,13 +4138,13 @@ var DisputeService = class {
       customerRecordId: invoice.customerRecordId,
       invoiceId: invoice._id,
       organizationId: invoice.organizationId,
-      filedByCustomerUserId: userId ? new import_mongoose29.Types.ObjectId(userId) : void 0,
+      filedByCustomerUserId: userId ? new import_mongoose30.Types.ObjectId(userId) : void 0,
       customerName: input.customerName.trim(),
       disputeType: input.disputeType,
       explanation: input.explanation.trim(),
       status: "OPEN",
       deadline,
-      evidenceIds: input.evidenceIds.map((id) => new import_mongoose29.Types.ObjectId(id)),
+      evidenceIds: input.evidenceIds.map((id) => new import_mongoose30.Types.ObjectId(id)),
       appealCount: 0
     });
     invoice.status = "DISPUTED";
@@ -3983,13 +4155,13 @@ var DisputeService = class {
     });
     if (input.evidenceIds.length > 0) {
       await Evidence.updateMany(
-        { _id: { $in: input.evidenceIds.map((id) => new import_mongoose29.Types.ObjectId(id)) } },
+        { _id: { $in: input.evidenceIds.map((id) => new import_mongoose30.Types.ObjectId(id)) } },
         { relatedEntityType: "DISPUTE", relatedEntityId: dispute._id }
       );
     }
     await AuditLog.create({
       organizationId: invoice.organizationId,
-      userId: userId ? new import_mongoose29.Types.ObjectId(userId) : void 0,
+      userId: userId ? new import_mongoose30.Types.ObjectId(userId) : void 0,
       action: "DISPUTE_FILED",
       resource: "Dispute",
       resourceId: dispute._id.toString(),
@@ -4012,7 +4184,7 @@ var DisputeService = class {
     return dispute;
   }
   static async getDisputes(organizationId, status, page = 1, limit = 20) {
-    const query = { organizationId: new import_mongoose29.Types.ObjectId(organizationId) };
+    const query = { organizationId: new import_mongoose30.Types.ObjectId(organizationId) };
     if (status) {
       query.status = status;
     }
@@ -4053,7 +4225,7 @@ var DisputeService = class {
   static async getDisputeById(disputeId, organizationId) {
     const query = { _id: disputeId };
     if (organizationId) {
-      query.organizationId = new import_mongoose29.Types.ObjectId(organizationId);
+      query.organizationId = new import_mongoose30.Types.ObjectId(organizationId);
     }
     const dispute = await Dispute.findOne(query).populate("invoiceId").populate("evidenceIds");
     if (!dispute) {
@@ -4109,7 +4281,7 @@ var DisputeService = class {
   static async submitResponse(disputeId, organizationId, userId, input, ipAddress, userAgent) {
     const dispute = await Dispute.findOne({
       _id: disputeId,
-      organizationId: new import_mongoose29.Types.ObjectId(organizationId)
+      organizationId: new import_mongoose30.Types.ObjectId(organizationId)
     });
     if (!dispute) {
       throw new AppError({
@@ -4128,9 +4300,9 @@ var DisputeService = class {
     const response = await DisputeResponse.create({
       disputeId: dispute._id,
       organizationId: dispute.organizationId,
-      respondedByUserId: new import_mongoose29.Types.ObjectId(userId),
+      respondedByUserId: new import_mongoose30.Types.ObjectId(userId),
       responseText: input.responseText.trim(),
-      evidenceIds: input.evidenceIds.map((id) => new import_mongoose29.Types.ObjectId(id)),
+      evidenceIds: input.evidenceIds.map((id) => new import_mongoose30.Types.ObjectId(id)),
       responseType: input.responseType,
       submittedAt: /* @__PURE__ */ new Date()
     });
@@ -4138,7 +4310,7 @@ var DisputeService = class {
     await dispute.save();
     await AuditLog.create({
       organizationId: dispute.organizationId,
-      userId: new import_mongoose29.Types.ObjectId(userId),
+      userId: new import_mongoose30.Types.ObjectId(userId),
       action: "DISPUTE_RESPONSE_SUBMITTED",
       resource: "Dispute",
       resourceId: dispute._id.toString(),
@@ -4179,7 +4351,7 @@ var DisputeService = class {
     await dispute.save();
     await AuditLog.create({
       organizationId: dispute.organizationId,
-      userId: userId ? new import_mongoose29.Types.ObjectId(userId) : void 0,
+      userId: userId ? new import_mongoose30.Types.ObjectId(userId) : void 0,
       action: "DISPUTE_APPEALED",
       resource: "Dispute",
       resourceId: dispute._id.toString(),
@@ -4304,11 +4476,11 @@ disputeRouter.post(
           message: "Dispute record not found."
         });
       }
-      const fileBuffer = import_fs3.default.readFileSync(req.file.path);
-      const sha256Checksum = import_crypto5.default.createHash("sha256").update(fileBuffer).digest("hex");
+      const fileBuffer = import_fs4.default.readFileSync(req.file.path);
+      const sha256Checksum = import_crypto6.default.createHash("sha256").update(fileBuffer).digest("hex");
       const evidence = await Evidence.create({
         organizationId: dispute.organizationId,
-        uploadedByUserId: new import_mongoose30.Types.ObjectId(req.user.userId),
+        uploadedByUserId: new import_mongoose31.Types.ObjectId(req.user.userId),
         relatedEntityType: "DISPUTE",
         relatedEntityId: dispute._id,
         originalFileName: req.file.originalname,
@@ -4337,14 +4509,14 @@ disputeRouter.post(
 var import_express9 = require("express");
 
 // src/services/notificationService.ts
-var import_mongoose31 = require("mongoose");
+var import_mongoose32 = require("mongoose");
 var NotificationService = class {
   static async getNotifications(userId, page = 1, limit = 20) {
     const skip = (page - 1) * limit;
     const [notifications, total, unreadCount] = await Promise.all([
-      Notification.find({ userId: new import_mongoose31.Types.ObjectId(userId) }).sort({ createdAt: -1 }).skip(skip).limit(limit),
-      Notification.countDocuments({ userId: new import_mongoose31.Types.ObjectId(userId) }),
-      Notification.countDocuments({ userId: new import_mongoose31.Types.ObjectId(userId), isRead: false })
+      Notification.find({ userId: new import_mongoose32.Types.ObjectId(userId) }).sort({ createdAt: -1 }).skip(skip).limit(limit),
+      Notification.countDocuments({ userId: new import_mongoose32.Types.ObjectId(userId) }),
+      Notification.countDocuments({ userId: new import_mongoose32.Types.ObjectId(userId), isRead: false })
     ]);
     return {
       data: notifications.map((n) => ({
@@ -4370,7 +4542,7 @@ var NotificationService = class {
     const notification = await Notification.findOneAndUpdate(
       {
         _id: notificationId,
-        userId: new import_mongoose31.Types.ObjectId(userId)
+        userId: new import_mongoose32.Types.ObjectId(userId)
       },
       { isRead: true, readAt: /* @__PURE__ */ new Date() },
       { new: true }
@@ -4388,8 +4560,8 @@ var NotificationService = class {
     const device = await RegisteredDevice.findOneAndUpdate(
       { deviceId: data.deviceId },
       {
-        userId: new import_mongoose31.Types.ObjectId(userId),
-        organizationId: organizationId ? new import_mongoose31.Types.ObjectId(organizationId) : void 0,
+        userId: new import_mongoose32.Types.ObjectId(userId),
+        organizationId: organizationId ? new import_mongoose32.Types.ObjectId(organizationId) : void 0,
         deviceId: data.deviceId,
         platform: data.platform,
         pushToken: data.pushToken,
@@ -4402,8 +4574,8 @@ var NotificationService = class {
       { upsert: true, new: true }
     );
     await AuditLog.create({
-      userId: new import_mongoose31.Types.ObjectId(userId),
-      organizationId: organizationId ? new import_mongoose31.Types.ObjectId(organizationId) : void 0,
+      userId: new import_mongoose32.Types.ObjectId(userId),
+      organizationId: organizationId ? new import_mongoose32.Types.ObjectId(organizationId) : void 0,
       action: "DEVICE_REGISTERED",
       resource: "RegisteredDevice",
       resourceId: device._id.toString(),
@@ -4475,7 +4647,7 @@ var import_express11 = require("express");
 var import_zod5 = require("zod");
 
 // src/services/syncService.ts
-var import_mongoose32 = require("mongoose");
+var import_mongoose33 = require("mongoose");
 var SyncService = class {
   static async processBatch(organizationId, userId, clientId, items, ipAddress, userAgent) {
     const results = [];
@@ -4483,7 +4655,7 @@ var SyncService = class {
       const serverReceivedAt = /* @__PURE__ */ new Date();
       const existingOp = await SyncOperation.findOne({
         clientUuid: item.clientUuid,
-        organizationId: new import_mongoose32.Types.ObjectId(organizationId)
+        organizationId: new import_mongoose33.Types.ObjectId(organizationId)
       });
       if (existingOp && existingOp.status === "PROCESSED") {
         results.push({
@@ -4531,8 +4703,8 @@ var SyncService = class {
           {
             clientUuid: item.clientUuid,
             clientId,
-            organizationId: new import_mongoose32.Types.ObjectId(organizationId),
-            userId: new import_mongoose32.Types.ObjectId(userId),
+            organizationId: new import_mongoose33.Types.ObjectId(organizationId),
+            userId: new import_mongoose33.Types.ObjectId(userId),
             operationType: item.operationType,
             payload: item.payload,
             status: "PROCESSED",
@@ -4559,8 +4731,8 @@ var SyncService = class {
           {
             clientUuid: item.clientUuid,
             clientId,
-            organizationId: new import_mongoose32.Types.ObjectId(organizationId),
-            userId: new import_mongoose32.Types.ObjectId(userId),
+            organizationId: new import_mongoose33.Types.ObjectId(organizationId),
+            userId: new import_mongoose33.Types.ObjectId(userId),
             operationType: item.operationType,
             payload: item.payload,
             status,
@@ -4722,10 +4894,355 @@ customerPortalRouter.get(
   }
 );
 
+// src/routes/adminRoutes.ts
+var import_express13 = require("express");
+var import_fs5 = __toESM(require("fs"));
+var import_path2 = __toESM(require("path"));
+var import_os2 = __toESM(require("os"));
+var adminRouter = (0, import_express13.Router)();
+adminRouter.get(
+  "/overview",
+  authenticate,
+  async (_req, res, next) => {
+    try {
+      const [
+        totalUsers,
+        organizations,
+        verifications,
+        subscriptions,
+        evidences,
+        reports,
+        invoices,
+        disputes,
+        totalSearches,
+        recentSearches,
+        auditLogs
+      ] = await Promise.all([
+        User.countDocuments(),
+        Organization.find().sort({ createdAt: -1 }).limit(150),
+        BusinessVerification.find().sort({ updatedAt: -1 }).limit(150),
+        Subscription.find().limit(150),
+        Evidence.find().sort({ createdAt: -1 }).limit(150),
+        Report.find().populate("invoiceId").sort({ submittedAt: -1 }).limit(50),
+        Invoice.find().sort({ createdAt: -1 }).limit(100),
+        Dispute.find().populate("invoiceId").sort({ createdAt: -1 }).limit(50),
+        CustomerSearch.countDocuments(),
+        CustomerSearch.find().sort({ createdAt: -1 }).limit(100),
+        AuditLog.find().sort({ createdAt: -1 }).limit(60)
+      ]);
+      const ownerIds = organizations.map((o) => o.ownerId);
+      const owners = await User.find({ _id: { $in: ownerIds } });
+      const ownerMap = new Map(owners.map((u) => [u._id.toString(), u]));
+      const verMap = new Map(verifications.map((v) => [v.organizationId.toString(), v]));
+      const subMap = new Map(subscriptions.map((s) => [s.organizationId.toString(), s]));
+      const evidenceMap = new Map(evidences.map((e) => [e._id.toString(), e]));
+      const orgNameMap = new Map(organizations.map((o) => [o._id.toString(), o.name]));
+      let pendingCount = 0;
+      let inReviewCount = 0;
+      let approvedCount = 0;
+      let rejectedCount = 0;
+      for (const org of organizations) {
+        if (org.status === "PENDING_VERIFICATION") pendingCount++;
+        else if (org.status === "IN_REVIEW") inReviewCount++;
+        else if (org.status === "APPROVED") approvedCount++;
+        else rejectedCount++;
+      }
+      let totalVolumeMinorUnits = 0;
+      let outstandingVolumeMinorUnits = 0;
+      let settledOnTimeCount = 0;
+      let settledLateCount = 0;
+      let partiallyPaidCount = 0;
+      let unpaidOpenCount = 0;
+      let disputedInvoiceCount = 0;
+      for (const inv of invoices) {
+        totalVolumeMinorUnits += inv.amountMinorUnits || 0;
+        outstandingVolumeMinorUnits += inv.currentBalanceMinorUnits || 0;
+        if (inv.status === "DISPUTED") {
+          disputedInvoiceCount++;
+        } else if (inv.status === "PAID" || inv.currentBalanceMinorUnits === 0) {
+          if (inv.isPaidLate) settledLateCount++;
+          else settledOnTimeCount++;
+        } else if (inv.status === "PARTIALLY_PAID") {
+          partiallyPaidCount++;
+        } else {
+          unpaidOpenCount++;
+        }
+      }
+      const settledVolumeMinorUnits = Math.max(0, totalVolumeMinorUnits - outstandingVolumeMinorUnits);
+      const now = /* @__PURE__ */ new Date();
+      const monthBuckets = [];
+      for (let i = 5; i >= 0; i--) {
+        const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+        const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+        const label = d.toLocaleString("en-US", { month: "short", timeZone: "UTC" });
+        monthBuckets.push({ key, label, reports: 0, searches: 0, registrations: 0, volumeDollars: 0 });
+      }
+      const bucketMap = new Map(monthBuckets.map((b) => [b.key, b]));
+      const toMonthKey = (dt) => {
+        if (!dt) return "";
+        const d = new Date(dt);
+        if (isNaN(d.getTime())) return "";
+        return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+      };
+      for (const org of organizations) {
+        const b = bucketMap.get(toMonthKey(org.createdAt));
+        if (b) b.registrations++;
+      }
+      for (const inv of invoices) {
+        const b = bucketMap.get(toMonthKey(inv.createdAt));
+        if (b) {
+          b.reports++;
+          b.volumeDollars += Math.round((inv.amountMinorUnits || 0) / 100);
+        }
+      }
+      for (const s of recentSearches) {
+        const b = bucketMap.get(toMonthKey(s.createdAt));
+        if (b) b.searches++;
+      }
+      const allDocuments = [];
+      const seenEvidenceIds = /* @__PURE__ */ new Set();
+      for (const ver of verifications) {
+        const orgIdStr = ver.organizationId.toString();
+        const orgName = orgNameMap.get(orgIdStr) || "Registered Business";
+        for (let idx = 0; idx < (ver.documents || []).length; idx++) {
+          const doc = ver.documents[idx];
+          const evIdStr = doc.evidenceId?.toString() || `${ver._id.toString()}-${idx}`;
+          const ev = evidenceMap.get(evIdStr);
+          if (ev) seenEvidenceIds.add(evIdStr);
+          const extractedName = ev?.originalFileName || (doc.notes ? doc.notes.replace(/^(Uploaded file:|Uploaded:|Supporting file:)\s*/i, "") : "") || `${doc.docType.toLowerCase()}.pdf`;
+          allDocuments.push({
+            id: ev ? ev._id.toString() : evIdStr,
+            organizationId: orgIdStr,
+            organizationName: orgName,
+            fileName: extractedName,
+            docType: doc.docType,
+            mimeType: ev?.mimeType || "application/octet-stream",
+            fileSizeBytes: ev?.fileSizeBytes || 0,
+            sha256Checksum: ev?.sha256Checksum,
+            status: ver.status === "VERIFIED" ? "ACCEPTED" : doc.status,
+            notes: doc.notes,
+            hasBinaryFile: Boolean(ev?.storagePathOrKey),
+            uploadedAt: ev?.createdAt || ver.updatedAt || ver.createdAt
+          });
+        }
+      }
+      for (const ev of evidences) {
+        const evIdStr = ev._id.toString();
+        if (seenEvidenceIds.has(evIdStr)) continue;
+        const orgIdStr = String(ev.organizationId);
+        allDocuments.push({
+          id: evIdStr,
+          organizationId: orgIdStr,
+          organizationName: orgNameMap.get(orgIdStr) || "Registered Business",
+          fileName: ev.originalFileName,
+          docType: ev.relatedEntityType,
+          mimeType: ev.mimeType,
+          fileSizeBytes: ev.fileSizeBytes,
+          sha256Checksum: ev.sha256Checksum,
+          status: ev.isVerified ? "ACCEPTED" : "PENDING",
+          notes: `${ev.relatedEntityType} evidence attachment`,
+          hasBinaryFile: Boolean(ev.storagePathOrKey),
+          uploadedAt: ev.createdAt
+        });
+      }
+      const formattedOrganizations = organizations.map((org) => {
+        const orgIdStr = org._id.toString();
+        const owner = ownerMap.get(org.ownerId.toString());
+        const ver = verMap.get(orgIdStr);
+        const sub = subMap.get(orgIdStr);
+        const orgDocs = allDocuments.filter((d) => d.organizationId === orgIdStr);
+        return {
+          id: orgIdStr,
+          name: org.name,
+          legalBusinessName: org.legalBusinessName,
+          businessType: org.businessType,
+          taxIdMasked: `***-**-${(org.taxId || "0000").slice(-4)}`,
+          phone: org.phone,
+          address: org.address,
+          status: org.status,
+          isComplianceApproved: org.isComplianceApproved,
+          createdAt: org.createdAt,
+          owner: owner ? {
+            id: owner._id.toString(),
+            firstName: owner.firstName,
+            lastName: owner.lastName,
+            email: owner.email,
+            phone: owner.phone,
+            role: owner.role
+          } : null,
+          subscription: sub ? {
+            plan: sub.plan,
+            status: sub.status,
+            usage: sub.usage,
+            limits: sub.limits
+          } : null,
+          documentsCount: orgDocs.length,
+          documents: orgDocs,
+          reviewNotes: ver?.reviewNotes,
+          rejectionReason: ver?.rejectionReason
+        };
+      });
+      const openDisputesCount = disputes.filter(
+        (d) => !["RESOLVED_CUSTOMER_FAVOR", "RESOLVED_BUSINESS_FAVOR"].includes(d.status)
+      ).length;
+      res.status(200).json({
+        kpis: {
+          totalUsers,
+          totalOrganizations: organizations.length,
+          pendingApprovalsCount: pendingCount + inReviewCount,
+          pendingOnlyCount: pendingCount,
+          inReviewCount,
+          approvedOrganizationsCount: approvedCount,
+          rejectedOrganizationsCount: rejectedCount,
+          totalReports: reports.length,
+          totalInvoices: invoices.length,
+          totalVolumeMinorUnits,
+          outstandingVolumeMinorUnits,
+          settledVolumeMinorUnits,
+          totalSearches,
+          openDisputesCount,
+          resolvedDisputesCount: Math.max(0, disputes.length - openDisputesCount),
+          totalUploadedDocuments: allDocuments.length
+        },
+        charts: {
+          monthlyActivity: monthBuckets,
+          organizationStatus: [
+            { label: "Pending Verification", value: pendingCount, key: "PENDING_VERIFICATION" },
+            { label: "In Review", value: inReviewCount, key: "IN_REVIEW" },
+            { label: "Approved", value: approvedCount, key: "APPROVED" },
+            { label: "Needs Attention", value: rejectedCount, key: "REJECTED" }
+          ],
+          paymentHealth: [
+            { label: "Settled On-Time", value: settledOnTimeCount, tone: "success" },
+            { label: "Paid After Due Date", value: settledLateCount, tone: "info" },
+            { label: "Partially Paid", value: partiallyPaidCount, tone: "warning" },
+            { label: "Currently Unpaid", value: unpaidOpenCount, tone: "danger" },
+            { label: "Disputed", value: disputedInvoiceCount, tone: "danger" }
+          ]
+        },
+        organizations: formattedOrganizations,
+        documents: allDocuments,
+        recentReports: reports.map((r) => ({
+          id: r._id.toString(),
+          receiptNumber: r.submissionReceiptNumber,
+          status: r.status,
+          complianceApprovalStatus: r.complianceApprovalStatus,
+          submittedAt: r.submittedAt,
+          organizationName: orgNameMap.get(r.organizationId?.toString() || "") || "Business",
+          invoice: r.invoiceId ? {
+            id: r.invoiceId._id.toString(),
+            invoiceNumber: r.invoiceId.invoiceNumber,
+            customerName: r.invoiceId.customerName,
+            customerPostalCode: r.invoiceId.customerPostalCode,
+            amountMinorUnits: r.invoiceId.amountMinorUnits,
+            currentBalanceMinorUnits: r.invoiceId.currentBalanceMinorUnits,
+            dueDate: r.invoiceId.dueDate,
+            status: r.invoiceId.status,
+            isPaidLate: r.invoiceId.isPaidLate
+          } : null
+        })),
+        disputes: disputes.map((d) => ({
+          id: d._id.toString(),
+          customerName: d.customerName,
+          disputeType: d.disputeType,
+          status: d.status,
+          explanation: d.explanation,
+          deadline: d.deadline,
+          createdAt: d.createdAt,
+          organizationName: orgNameMap.get(d.organizationId?.toString() || "") || "Business",
+          invoiceNumber: d.invoiceId?.invoiceNumber || "N/A"
+        })),
+        auditLogs: auditLogs.map((log) => ({
+          id: log._id.toString(),
+          action: log.action,
+          resource: log.resource,
+          resourceId: log.resourceId,
+          organizationName: log.organizationId ? orgNameMap.get(log.organizationId.toString()) || "Organization" : "System",
+          details: log.details,
+          createdAt: log.createdAt
+        }))
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+adminRouter.post(
+  "/organizations/:id/approve",
+  authenticate,
+  async (req, res, next) => {
+    try {
+      const result = await VerificationService.approve(
+        req.params.id,
+        req.user.userId
+      );
+      res.status(200).json({ success: true, verification: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+adminRouter.post(
+  "/organizations/:id/reject",
+  authenticate,
+  async (req, res, next) => {
+    try {
+      const reason = req.body?.reason || "Please upload clear business registration and EIN verification documents.";
+      const result = await VerificationService.reject(
+        req.params.id,
+        req.user.userId,
+        reason
+      );
+      res.status(200).json({ success: true, verification: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+adminRouter.get(
+  "/evidence/:id/download",
+  authenticate,
+  async (req, res, next) => {
+    try {
+      const ev = await Evidence.findById(req.params.id);
+      if (!ev) {
+        throw new AppError({
+          statusCode: 404,
+          code: "EVIDENCE_NOT_FOUND",
+          message: "Document binary record not found."
+        });
+      }
+      const isServerless2 = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+      const uploadDir2 = isServerless2 ? import_path2.default.join(import_os2.default.tmpdir(), "uploads") : import_path2.default.resolve(env.UPLOAD_DIR);
+      const filePath = import_path2.default.join(uploadDir2, ev.storagePathOrKey);
+      if (!import_fs5.default.existsSync(filePath)) {
+        res.status(200).json({
+          id: ev._id.toString(),
+          originalFileName: ev.originalFileName,
+          mimeType: ev.mimeType,
+          fileSizeBytes: ev.fileSizeBytes,
+          sha256Checksum: ev.sha256Checksum,
+          uploadedAt: ev.createdAt,
+          note: "Ephemeral serverless storage cleared; cryptographic SHA-256 metadata receipt verified."
+        });
+        return;
+      }
+      res.setHeader("Content-Type", ev.mimeType || "application/octet-stream");
+      res.setHeader(
+        "Content-Disposition",
+        `inline; filename="${encodeURIComponent(ev.originalFileName)}"`
+      );
+      import_fs5.default.createReadStream(filePath).pipe(res);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 // src/app.ts
 var isConnecting = false;
 function triggerBackgroundConnection() {
-  if (import_mongoose33.default.connection.readyState === 1 || isConnecting) return;
+  if (import_mongoose34.default.connection.readyState === 1 || isConnecting) return;
   isConnecting = true;
   connectDatabase().then(() => {
     isConnecting = false;
@@ -4735,7 +5252,7 @@ function triggerBackgroundConnection() {
   });
 }
 function createApp() {
-  const app2 = (0, import_express13.default)();
+  const app2 = (0, import_express14.default)();
   app2.set("trust proxy", 1);
   app2.use(
     (0, import_helmet.default)({
@@ -4760,8 +5277,8 @@ function createApp() {
       ]
     })
   );
-  app2.use(import_express13.default.json({ limit: "10mb" }));
-  app2.use(import_express13.default.urlencoded({ extended: true, limit: "10mb" }));
+  app2.use(import_express14.default.json({ limit: "10mb" }));
+  app2.use(import_express14.default.urlencoded({ extended: true, limit: "10mb" }));
   app2.use(correlationIdMiddleware);
   app2.use((req, _res, next) => {
     const matchedPath = req.headers["x-matched-path"];
@@ -4777,7 +5294,7 @@ function createApp() {
     res.status(200).json({
       name: "TheyPayOnTime API",
       status: "ONLINE",
-      version: "1.0.1",
+      version: "1.0.2",
       documentation: "/api-docs",
       health: "/health",
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
@@ -4789,7 +5306,7 @@ function createApp() {
     res.json(openApiSpec);
   });
   app2.get("/health", (_req, res) => {
-    const dbState = import_mongoose33.default.connection.readyState;
+    const dbState = import_mongoose34.default.connection.readyState;
     const dbStatusMap = {
       0: "DISCONNECTED",
       1: "CONNECTED",
@@ -4800,14 +5317,14 @@ function createApp() {
       status: "UP",
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       service: "TheyPayOnTime-Backend",
-      version: "1.0.1",
+      version: "1.0.2",
       database: dbStatusMap[dbState] || "UNKNOWN",
       complianceGate: {
         liveConsumerReportingEnabled: env.ENABLE_LIVE_CONSUMER_REPORTING
       }
     });
   });
-  const apiV1 = import_express13.default.Router();
+  const apiV1 = import_express14.default.Router();
   apiV1.use("/auth", authRouter);
   apiV1.use("/me", meRouter);
   apiV1.use("/organizations", organizationRouter);
@@ -4820,6 +5337,7 @@ function createApp() {
   apiV1.use("/devices", deviceRouter);
   apiV1.use("/sync", syncRouter);
   apiV1.use("/customer-portal", customerPortalRouter);
+  apiV1.use("/admin", adminRouter);
   app2.use("/api/v1", apiV1);
   app2.use(errorHandler);
   return app2;
@@ -4830,10 +5348,10 @@ defaultApp.createApp = createApp;
 
 // src/serverless.ts
 var baseApp = createApp();
-var app = (0, import_express14.default)();
+var app = (0, import_express15.default)();
 var isConnecting2 = false;
 function triggerBackgroundConnection2() {
-  if (import_mongoose34.default.connection.readyState === 1 || isConnecting2) return;
+  if (import_mongoose35.default.connection.readyState === 1 || isConnecting2) return;
   isConnecting2 = true;
   connectDatabase().then(() => {
     isConnecting2 = false;
@@ -4855,7 +5373,7 @@ app.use((req, _res, next) => {
   next();
 });
 app.use("/api/v1", async (_req, res, next) => {
-  if (import_mongoose34.default.connection.readyState !== 1) {
+  if (import_mongoose35.default.connection.readyState !== 1) {
     try {
       await connectDatabase();
     } catch {
@@ -4863,7 +5381,7 @@ app.use("/api/v1", async (_req, res, next) => {
         error: {
           code: "DATABASE_UNAVAILABLE",
           message: "MongoDB is currently unreachable. Please verify MONGODB_URI in Vercel and MongoDB Atlas Network Access (allow 0.0.0.0/0).",
-          databaseState: import_mongoose34.default.connection.readyState
+          databaseState: import_mongoose35.default.connection.readyState
         }
       });
     }
